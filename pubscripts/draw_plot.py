@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 from itertools import cycle
 from mpl_toolkits.mplot3d import Axes3D
-from scipy import interp
+from numpy import interp
 import matplotlib as mpl
 mpl.use('Agg')
 import matplotlib.pyplot as plt
