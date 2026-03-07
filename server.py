@@ -45,7 +45,6 @@ JONG_INFO_PATH = os.getenv(
     os.path.join(BASE_DIR, "TACC_A_jong_info.csv")
 )
 
-# local application.py 실행과 동일한 기본 경로
 ILEARN_SCRIPT_PATH = os.getenv(
     "ILEARN_SCRIPT_PATH",
     os.path.join(BASE_DIR, "iLearn", "iLearn-nucleotide-acc.py")
@@ -53,7 +52,6 @@ ILEARN_SCRIPT_PATH = os.getenv(
 
 SEQ_TYPE = os.getenv("SEQ_TYPE", "DNA")  # DNA or RNA
 TACC_LAG = os.getenv("TACC_LAG", "")     # "" 이면 lag 미지정
-TOP_K_DEFAULT = int(os.getenv("TOP_K_DEFAULT", "1"))
 
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8000"))
@@ -74,19 +72,32 @@ _CLASS_MAPPING = None
 # =============================================================================
 def load_model(model_path: str):
     """pickle 우선, 실패 시 joblib fallback"""
+    pickle_error = None
+    joblib_error = None
+
     try:
         with open(model_path, "rb") as f:
             model = pickle.load(f)
         logger.info("Model loaded via pickle: %s", model_path)
         return model
-    except Exception:
-        try:
-            import joblib
-            model = joblib.load(model_path)
-            logger.info("Model loaded via joblib: %s", model_path)
-            return model
-        except Exception as e:
-            raise RuntimeError(f"모델 로딩 실패: {model_path} / 원인: {e}")
+    except Exception as e:
+        pickle_error = e
+        logger.exception("pickle load failed")
+
+    try:
+        import joblib
+        model = joblib.load(model_path)
+        logger.info("Model loaded via joblib: %s", model_path)
+        return model
+    except Exception as e:
+        joblib_error = e
+        logger.exception("joblib load failed")
+
+    raise RuntimeError(
+        f"모델 로딩 실패: {model_path}\n"
+        f"- pickle error: {pickle_error}\n"
+        f"- joblib error: {joblib_error}"
+    )
 
 
 def get_model_expected_features(model) -> int:
@@ -98,6 +109,7 @@ def get_model_expected_features(model) -> int:
         for _, step in reversed(model.steps):
             if hasattr(step, "n_features_in_"):
                 return int(step.n_features_in_)
+
     raise AttributeError("모델에서 n_features_in_를 찾을 수 없습니다.")
 
 
@@ -262,7 +274,7 @@ def extract_best_sequence_candidate(text: str) -> str:
         if merged:
             return merged
 
-    # 4) 마지막 fallback: 전체 텍스트에서 긴 핵산 블록 찾기
+    # 4) 마지막 fallback
     blocks = re.findall(r"[ACGTUNacgtun\s]{20,}", raw)
     cleaned_blocks = []
 
@@ -283,9 +295,7 @@ def extract_best_sequence_candidate(text: str) -> str:
 
 
 def normalize_agent_sequence_input(input_text: str) -> str:
-    """
-    Agent가 어떤 형식으로 넘기더라도 최종적으로 순수 핵산 서열만 반환.
-    """
+    """Agent 입력에서 최종적으로 순수 핵산 서열만 반환"""
     candidate = extract_best_sequence_candidate(input_text)
     return sanitize_sequence_text(candidate)
 
@@ -297,9 +307,7 @@ def run_ilearn_tacc(
     seq_type: str = "DNA",
     lag: Optional[int] = None,
 ) -> None:
-    """
-    iLearn TACC 실행
-    """
+    """iLearn TACC 실행"""
     if not os.path.exists(ilearn_acc_py):
         raise FileNotFoundError(f"iLearn script not found: {ilearn_acc_py}")
 
@@ -345,9 +353,7 @@ def run_ilearn_tacc(
 
 
 def load_ilearn_csv(out_csv: str) -> pd.DataFrame:
-    """
-    iLearn 출력 CSV/TSV를 견고하게 로드
-    """
+    """iLearn 출력 CSV/TSV를 견고하게 로드"""
     if not os.path.exists(out_csv):
         raise FileNotFoundError(f"iLearn 결과 파일이 없습니다: {out_csv}")
 
@@ -368,37 +374,61 @@ def load_ilearn_csv(out_csv: str) -> pd.DataFrame:
 def to_feature_matrix(df: pd.DataFrame, n_expected: Optional[int] = None) -> np.ndarray:
     """
     iLearn 출력에서 feature만 안정적으로 추출
-    - object 컬럼이라고 바로 삭제하지 않음
-    - 숫자 변환 후 전부 NaN인 컬럼만 제거
+    - 숫자 변환 후 전부 NaN인 컬럼 제거
+    - 모델 기대 차원보다 1개 많으면 마지막 n_expected개 컬럼 사용
     """
     work = df.copy()
 
     if work.shape[0] == 0:
         raise ValueError("iLearn output is empty.")
 
-    # 1개 샘플만 사용
     work = work.iloc[[0], :]
 
-    # 명백한 비-feature 컬럼만 제거
+    logger.info("Raw iLearn columns before parsing: %s", list(work.columns))
+    logger.info("Raw iLearn first row before parsing: %s", work.head(1).to_dict(orient="records"))
+
     drop_cols = []
     for c in work.columns:
         lc = str(c).strip().lower()
-        if lc in {"name", "nameseq", "seqname", "id", "label", "class"}:
+
+        if lc in {
+            "name", "nameseq", "seqname", "id", "label", "class",
+            "sequence", "seq", "sample", "sample_name", "sampleid",
+            "sample_id", "samplename", "index", "no", "#"
+        }:
+            drop_cols.append(c)
+
+        if lc.startswith("unnamed:"):
             drop_cols.append(c)
 
     if drop_cols:
+        logger.info("Dropping obvious non-feature columns: %s", drop_cols)
         work = work.drop(columns=drop_cols, errors="ignore")
 
-    # 숫자 변환 시도
     work = work.apply(pd.to_numeric, errors="coerce")
 
-    # 전부 NaN인 컬럼 제거
-    work = work.dropna(axis=1, how="all")
+    all_nan_cols = work.columns[work.isna().all()].tolist()
+    if all_nan_cols:
+        logger.info("Dropping all-NaN columns after numeric coercion: %s", all_nan_cols)
+        work = work.drop(columns=all_nan_cols, errors="ignore")
 
-    # 남은 NaN이 있으면 에러
     if work.isna().any().any():
         bad_cols = work.columns[work.isna().any()].tolist()
-        raise ValueError(f"NaN values remain in parsed feature columns: {bad_cols}")
+        raise ValueError(
+            f"NaN values remain in parsed feature columns: {bad_cols} | "
+            f"columns={list(work.columns)}"
+        )
+
+    logger.info("Parsed numeric columns before final dimension check: %s", list(work.columns))
+    logger.info("Parsed numeric shape before final dimension check: rows=%d, cols=%d", work.shape[0], work.shape[1])
+
+    if n_expected is not None and work.shape[1] == n_expected + 1:
+        logger.warning(
+            "Feature count is one more than expected (%d vs %d). "
+            "Using the last %d columns as feature vector.",
+            work.shape[1], n_expected, n_expected
+        )
+        work = work.iloc[:, -n_expected:]
 
     X = work.to_numpy(dtype=float)
 
@@ -407,7 +437,8 @@ def to_feature_matrix(df: pd.DataFrame, n_expected: Optional[int] = None) -> np.
 
     if n_expected is not None and X.shape[1] != n_expected:
         raise ValueError(
-            f"Feature dimension mismatch: expected {n_expected}, got {X.shape[1]}"
+            f"Feature dimension mismatch: expected {n_expected}, got {X.shape[1]} | "
+            f"columns={list(work.columns)} | values={work.head(1).to_dict(orient='records')}"
         )
 
     return X
@@ -433,9 +464,7 @@ def extract_scientific_name(class_name: str) -> str:
 
 def _normalize_mapping_key(value: Any) -> List[Any]:
     """예측 label / CSV key를 유연하게 매칭하기 위한 후보 키 생성"""
-    candidates: List[Any] = []
-
-    candidates.append(value)
+    candidates: List[Any] = [value]
 
     try:
         s = str(value).strip()
@@ -580,6 +609,8 @@ def build_result_from_prediction(pred: Any, proba: Optional[np.ndarray]) -> Dict
     info = _lookup_species_info(pred)
 
     result = {
+        "predicted_label": str(pred),
+        "class_name": info.get("class_name"),
         "scientific_name": info.get("scientific_name"),
         "species_name": info.get("species_name"),
     }
@@ -589,6 +620,9 @@ def build_result_from_prediction(pred: Any, proba: Optional[np.ndarray]) -> Dict
             result["max_probability"] = float(np.max(proba))
         except Exception:
             pass
+
+    logger.info("Prediction mapping info: %s", info)
+    logger.info("Final response JSON: %s", result)
 
     return result
 
@@ -641,11 +675,13 @@ def _generate_feature_debug(sequence_text: str) -> Dict[str, Any]:
             "normalized_length": len(seq),
             "normalized_preview": summarize_seq(seq),
             "raw_feature_shape": list(df_feat.shape),
+            "raw_feature_columns": [str(c) for c in df_feat.columns],
             "parsed_feature_shape": list(X.shape),
             "expected_feature_count": n_expected,
             "feature_preview_first_20": flat[:20].tolist(),
             "feature_sha256": feature_digest,
             "predicted_label_raw": str(pred),
+            "predicted_class_name": species_info.get("class_name"),
             "predicted_scientific_name": species_info.get("scientific_name"),
             "predicted_species_name": species_info.get("species_name"),
             "max_probability": float(np.max(proba)) if proba is not None else None,
@@ -667,14 +703,15 @@ def _generate_feature_debug(sequence_text: str) -> Dict[str, Any]:
 # =============================================================================
 @mcp.tool(
     description=(
-        "Classify species from a nucleotide sequence input. "
-        "Even if the agent sends extra prose, labels, markdown, JSON, code fences, "
-        "or FASTA wrappers, the tool will internally extract and use only the nucleotide sequence. "
-        "Return only the final predicted scientific name and species name "
-        "based strictly on the Random Forest prediction using TACC features."
+        "Read-only species classification tool. "
+        "Input is a nucleotide sequence or FASTA-like text. "
+        "The tool internally extracts only the nucleotide sequence, "
+        "runs TACC feature extraction and Random Forest prediction, "
+        "and returns predicted_label, scientific_name, species_name, and max_probability. "
+        "This tool does not modify files, create records, or perform external side effects."
     )
 )
-def classify_species_from_sequence(sequence_text: str, top_k: int = TOP_K_DEFAULT) -> Dict[str, Any]:
+def classify_species_from_sequence(sequence_text: str) -> Dict[str, Any]:
     """
     입력된 핵산 서열 텍스트를 FASTA로 변환하고,
     iLearn TACC -> Random Forest -> class mapping 순서로 종 판별
@@ -690,7 +727,6 @@ def classify_species_from_sequence(sequence_text: str, top_k: int = TOP_K_DEFAUL
 
         work_dir = tempfile.mkdtemp(prefix="rf_tacc_")
 
-        # Agent가 어떤 형식으로 보내도 최종적으로 서열만 추출
         seq = normalize_agent_sequence_input(raw_input)
         logger.info("Normalized sequence length: %d", len(seq))
         logger.info("Normalized sequence preview: %s", summarize_seq(seq))
@@ -714,6 +750,8 @@ def classify_species_from_sequence(sequence_text: str, top_k: int = TOP_K_DEFAUL
 
         df_feat = load_ilearn_csv(out_csv)
         logger.info("Loaded iLearn feature shape: rows=%d, cols=%d", df_feat.shape[0], df_feat.shape[1])
+        logger.info("Loaded iLearn columns: %s", list(df_feat.columns))
+        logger.info("Loaded iLearn first row: %s", df_feat.head(1).to_dict(orient="records"))
 
         n_expected = get_model_expected_features(_MODEL)
         logger.info("Model expected feature count: %d", n_expected)
@@ -724,11 +762,16 @@ def classify_species_from_sequence(sequence_text: str, top_k: int = TOP_K_DEFAUL
         pred, proba = predict(_MODEL, X)
         logger.info("Final predicted label: %s", str(pred))
 
-        return build_result_from_prediction(pred, proba)
+        result = build_result_from_prediction(pred, proba)
+        logger.info("Returning classification result: %s", result)
+
+        return result
 
     except Exception as e:
         logger.exception("Inference failed")
         return {
+            "predicted_label": None,
+            "class_name": None,
             "scientific_name": None,
             "species_name": None,
             "error": f"Inference failed: {e}",
@@ -741,14 +784,12 @@ def classify_species_from_sequence(sequence_text: str, top_k: int = TOP_K_DEFAUL
 
 @mcp.tool(
     description=(
-        "Classify species from FASTA text. "
-        "Even if the agent sends extra prose, markdown, JSON, code fences, "
-        "or wrappers, the tool will internally extract and use only the nucleotide sequence. "
-        "Return only the final predicted scientific name and species name "
-        "based strictly on the Random Forest prediction using TACC features."
+        "Read-only species classification tool for FASTA input. "
+        "Returns predicted_label, scientific_name, species_name, and max_probability. "
+        "This tool has no side effects."
     )
 )
-def classify_species_from_fasta(fasta_text: str, top_k: int = TOP_K_DEFAULT) -> Dict[str, Any]:
+def classify_species_from_fasta(fasta_text: str) -> Dict[str, Any]:
     """FASTA 형식 문자열 입력용 보조 tool"""
     try:
         raw_input = str(fasta_text)
@@ -759,11 +800,13 @@ def classify_species_from_fasta(fasta_text: str, top_k: int = TOP_K_DEFAULT) -> 
         logger.info("Normalized FASTA sequence length: %d", len(seq_only))
         logger.info("Normalized FASTA sequence preview: %s", summarize_seq(seq_only))
 
-        return classify_species_from_sequence(seq_only, top_k=top_k)
+        return classify_species_from_sequence(seq_only)
 
     except Exception as e:
         logger.exception("FASTA parsing failed")
         return {
+            "predicted_label": None,
+            "class_name": None,
             "scientific_name": None,
             "species_name": None,
             "error": f"Failed to parse FASTA input: {e}",
@@ -772,8 +815,8 @@ def classify_species_from_fasta(fasta_text: str, top_k: int = TOP_K_DEFAULT) -> 
 
 @mcp.tool(
     description=(
-        "Debug tool for checking whether the nucleotide sequence is passed intact through MCP. "
-        "Returns raw input length, normalized sequence length, and previews."
+        "Read-only debug tool. "
+        "Checks whether the nucleotide sequence is passed intact through MCP."
     )
 )
 def debug_sequence_input(sequence_text: str) -> Dict[str, Any]:
@@ -800,7 +843,7 @@ def debug_sequence_input(sequence_text: str) -> Dict[str, Any]:
 
 
 @mcp.tool(
-    description="Debug tool to inspect the exact feature vector generated from input sequence."
+    description="Read-only debug tool to inspect the exact feature vector generated from input sequence."
 )
 def debug_feature_vector(sequence_text: str) -> Dict[str, Any]:
     try:
@@ -815,8 +858,8 @@ def debug_feature_vector(sequence_text: str) -> Dict[str, Any]:
 
 @mcp.tool(
     description=(
-        "Debug tool to compare prediction pipeline details including parsed feature hash, "
-        "predicted label, and current file paths."
+        "Read-only debug tool to compare prediction pipeline details including "
+        "parsed feature hash, predicted label, and current file paths."
     )
 )
 def debug_compare_prediction(sequence_text: str) -> Dict[str, Any]:
@@ -832,7 +875,10 @@ def debug_compare_prediction(sequence_text: str) -> Dict[str, Any]:
 
 
 @mcp.tool(
-    description="Check whether model, class mapping CSV, and iLearn script are properly loaded and ready."
+    description=(
+        "Read-only health check. "
+        "Checks whether model, class mapping CSV, and iLearn script are properly loaded and ready."
+    )
 )
 def health_check() -> Dict[str, Any]:
     try:
@@ -846,7 +892,7 @@ def health_check() -> Dict[str, Any]:
             "ilearn_script_path": ILEARN_SCRIPT_PATH,
             "seq_type": SEQ_TYPE,
             "tacc_lag": int(TACC_LAG) if str(TACC_LAG).strip() else None,
-            "notes": "Server is healthy.",
+            "notes": "Server is healthy and read-only classification tools are ready.",
         }
     except Exception as e:
         logger.exception("Health check failed")
